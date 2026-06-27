@@ -1,5 +1,6 @@
 """Entry point for TMFlow (= DIME off-policy framework + beta-conditioned flow actor learned by
-value-only tilt matching + TI critic target). Mirrors run_amdp.py. Run e.g.:
+value-only tilt matching + a divergence-free companion-SDE entropy-surrogate critic target;
+NO grad_a Q, NO CNF divergence, NO Hutchinson trace). Mirrors run_amdp.py. Run e.g.:
     python run_tmflow.py alg=tmflow env_name=dm_control/cartpole-balance seed=0 wandb.activate=false
 """
 import os

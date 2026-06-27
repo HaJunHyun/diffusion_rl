@@ -19,7 +19,7 @@ from gymnasium import spaces
 from diffusion.dime import DIME
 from diffusion.od.flow_sampling import (
     _TMFLOW, setup_constants, flow_sample, flow_actor_init, ode_latents, apply_v,
-    flow_action_entropy, two_hot, critic_q_min, INTERP,
+    flow_action_entropy, companion_sde_weight, two_hot, critic_q_min, INTERP,
 )
 from diffusion.flow_policy import erf_squash
 
@@ -59,7 +59,7 @@ class TMFlow(DIME):
         assert _TMFLOW["n_beta_act"] >= 2, "[TMFlow] n_beta_act must be >= 2"
         assert 0.0 < _TMFLOW["ent_eps"] < 0.5, \
             f"[TMFlow] ent_eps must be in (0,0.5), got {_TMFLOW['ent_eps']}"
-        _mode = "PURE-DOC(no-cond,iter-refine)" if _TMFLOW["pure_doc"] else "beta-cond-sweep(carryover)"
+        _mode = "PURE-DOC(mirror-descent diagnostic)" if _TMFLOW["pure_doc"] else "beta-cond-sweep(anneal 0->1)"
         print(f"[TMFlow cfg] mode={_mode} interp={_TMFLOW['interpolant']} itm=standard "
               f"center={_TMFLOW['center_reward']} exact_itm={_TMFLOW['itm_exact']} "
               f"n_beta_act={_TMFLOW['n_beta_act']} k_act={_TMFLOW['k_act']} "
@@ -100,8 +100,9 @@ class TMFlow(DIME):
         def step(params, opt_state, sb, x1b, key):
             def loss(p):
                 k1, k2 = jax.random.split(key)
-                lc = cfm_distill_loss(net, {"params": p}, k1, x1b, sb, base_std)
-                lb = beta0_boundary_loss(net, {"params": p}, k2, sb, A, base_std)
+                interp = _TMFLOW["interpolant"]
+                lc = cfm_distill_loss(net, {"params": p}, k1, x1b, sb, base_std, interpolant=interp)
+                lb = beta0_boundary_loss(net, {"params": p}, k2, sb, A, base_std, interpolant=interp)
                 return lc + lb
             l, g = jax.value_and_grad(loss)(params)
             u, opt_state = opt.update(g, opt_state)
@@ -137,7 +138,13 @@ class TMFlow(DIME):
                                              1.0, A, N, base_std, k, ent_eps)
         Q_next = critic_q_min(qf_state, qf_state.target_params, qf_state.target_batch_stats,
                               next_observations, a_next, z_atoms, dkey)
-        V_next = jax.lax.stop_gradient(Q_next + alpha * H_next)        # Q(s',a') + alpha * H_lb(s')
+        # Drop the state/action-INDEPENDENT d*log2 from the BACKUP for numerical conditioning: it shifts
+        # every Q by ~alpha*d*log2/(1-gamma) and can saturate the categorical atoms (the old TI failure
+        # mode). H_backup = H_next - d*log2 = -energy. The constant is a GLOBAL Q-shift, so it cancels in
+        # the actor tilt after per-state centering. Raw entropy is still logged + used by the alpha dual.
+        H_const = A * jnp.log(2.0)
+        H_backup = H_next - H_const
+        V_next = jax.lax.stop_gradient(Q_next + alpha * H_backup)      # Q(s',a') + alpha*(-energy)
         target_dist = jax.lax.stop_gradient(two_hot(rewards + (1.0 - dones) * gamma * V_next,
                                                     v_min, v_max, num_atoms))
 
@@ -156,8 +163,8 @@ class TMFlow(DIME):
             qf_state.params, qf_state.batch_stats, dkey)
         qf_state = qf_state.apply_gradients(grads=grads)
         qf_state = qf_state.replace(batch_stats=state_updates["batch_stats"])
-        metrics = {"critic_loss": loss, "current_q_values": qmean,
-                   "next_q_values": jnp.mean(V_next), "entropy_next": jnp.mean(H_next)}
+        metrics = {"critic_loss": loss, "current_q_values": qmean, "next_q_values": jnp.mean(V_next),
+                   "entropy_next_raw": jnp.mean(H_next), "entropy_next_backup": jnp.mean(H_backup)}
         return qf_state, metrics, key
 
     # ----------------------------- actor: value-only tilt matching ----------------
@@ -170,9 +177,11 @@ class TMFlow(DIME):
         alpha = ent_coef_state.apply_fn({"params": ent_coef_state.params}, n_env_interacts)  # auto-tuned
 
         if _TMFLOW["pure_doc"]:
-            # ===== PURE DOCUMENTATION: single NON-conditioned net (beta=1 fixed => the net ignores
-            # beta), ONE iterative-refinement tilt step per update (accumulates over updates),
-            # centered advantage, NO beta-sweep, NO b0 anchor. Nothing carried over. =====
+            # ===== PURE-DOC iterative tilting / MIRROR-DESCENT DIAGNOSTIC: single NON-conditioned net
+            # (beta=1 fixed => net ignores beta), ONE ITM tilt step per update. NOTE: repeated with a
+            # frozen critic this accumulates ~ rho_ref*exp(n*h*R) over n updates -- it is NOT the exact
+            # AMDP one-shot target rho_ref*exp(R). It is a DIAGNOSTIC; for exact reference->Boltzmann
+            # annealing use the beta-conditioned sweep (beta grid 0->1) below. =====
             K = _TMFLOW["k_act"]; h = _TMFLOW["pure_h"]; clip = _TMFLOW["tilt_clip"]
             center = _TMFLOW["center_reward"]
             B0 = observations.shape[0]; obs_r = jnp.repeat(observations, K, axis=0); Bm = B0 * K
@@ -204,11 +213,12 @@ class TMFlow(DIME):
             _, Hs = flow_action_entropy(actor_state, jax.lax.stop_gradient(actor_state.params),
                                         obs_r, ke, 1.0, A, N, base_std, k, ent_eps)
             H = jnp.mean(Hs)
-            metrics = {"entropy": H, "run_costs": -H, "sto_costs": 0.0, "terminal_costs": 0.0,
+            metrics = {"entropy": H, "entropy_raw": H, "entropy_backup": H - A * jnp.log(2.0),
+                       "run_costs": -H, "sto_costs": 0.0, "terminal_costs": 0.0,
                        "adv_mag": jnp.mean(jnp.abs(Rbar)), "alpha": alpha, "tilt_kl": 0.5 * h * h * jnp.var(R)}
             return actor_state, qf_state, jnp.array(0.0), key, [metrics, {}]
 
-        # ===== else: beta-conditioned sweep (the carryover version) =====
+        # ===== else: beta-conditioned sweep (reference->Boltzmann annealing over a beta grid 0->1) =====
         nba = _TMFLOW["n_beta_act"]; K = _TMFLOW["k_act"]
         center = _TMFLOW["center_reward"]; exact = _TMFLOW["itm_exact"]
         clip = _TMFLOW["tilt_clip"]; use_vtr = _TMFLOW["use_velocity_tr"]
@@ -225,8 +235,13 @@ class TMFlow(DIME):
             params, opt_state, key = carry
             src = jax.lax.stop_gradient(params)   # iterative refinement: source = current (sg) flow
             key, k1, k2, k3, k4 = jax.random.split(key, 5)
-            # endpoint y ~ nu_{beta_m} from the current flow at tilt level beta_m
-            y, _ = ode_latents(actor_state, src, obs_r, k1, beta_m, N, base_std, A)
+            # endpoint y ~ nu_{beta_m}. beta=0 is the EXACT VP reference (rho_ref) -- sample it directly
+            # as N(0, base_std^2), do NOT approximate it through the net's ODE.
+            def _y_beta0(_):
+                return base_std * jax.random.normal(k1, (Bm, A))
+            def _y_flow(_):
+                return ode_latents(actor_state, src, obs_r, k1, beta_m, N, base_std, A)[0]
+            y = jax.lax.cond(beta_m <= 1e-8, _y_beta0, _y_flow, operand=None)
             q = critic_q_min(qf_state, qf_state.params, qf_state.batch_stats,
                              obs_r, erf_squash(y, k), z_atoms, k4)
             R = q / alpha                                          # tilt reward R = Q/alpha at the endpoint
@@ -242,7 +257,12 @@ class TMFlow(DIME):
             I_t = at * z + bt * y
             Idot = adt * z + bdt * y
             beta_next = beta_m + delta
-            v_src = apply_v(actor_state, src, I_t, obs_r, t, jnp.full((Bm, 1), beta_m))   # b_{t,beta_m}, sg
+            # source velocity b_{t,beta_m}; beta=0 is EXACTLY v_{t,0}=0 for the VP reference (not the net)
+            def _vsrc_beta0(_):
+                return jnp.zeros_like(Idot)
+            def _vsrc_flow(_):
+                return apply_v(actor_state, src, I_t, obs_r, t, jnp.full((Bm, 1), beta_m))
+            v_src = jax.lax.cond(beta_m <= 1e-8, _vsrc_beta0, _vsrc_flow, operand=None)
 
             def aloss(p):
                 v_hat = apply_v(actor_state, p, I_t, obs_r, t, jnp.full((Bm, 1), beta_next))
@@ -252,18 +272,28 @@ class TMFlow(DIME):
                 b0 = jnp.mean(apply_v(actor_state, p, I_t, obs_r, t, jnp.zeros((Bm, 1))) ** 2)  # VP: v(beta=0)=0
                 loss = itm + b0c * b0
                 if use_vtr:
+                    # AMDP/SOC-aligned control-space TR: 1/2||u_theta-u_old||^2 = (2/sigma_t^2)||b-b_old||^2,
+                    # with the SAME VP companion-SDE weight the entropy surrogate uses.
                     v_old = apply_v(actor_state, jax.lax.stop_gradient(old_params), I_t, obs_r, t,
                                     jnp.full((Bm, 1), beta_next))
-                    loss = loss + vtr_lam * 0.5 * jnp.mean(jnp.sum((v_hat - v_old) ** 2, axis=-1))
+                    w_tr = companion_sde_weight(t, ent_eps)[:, 0]
+                    tr = jnp.mean(w_tr * jnp.sum((v_hat - v_old) ** 2, axis=-1))
+                    loss = loss + vtr_lam * tr
                 return loss
 
             g = jax.grad(aloss)(params)
             updates, opt_state = actor_state.tx.update(g, opt_state, params)
             params = optax.apply_updates(params, updates)
             kl_stage = 0.5 * (delta ** 2) * jnp.var(R)            # tilt-step KL ~ (h^2/2)Var[R] (document)
-            return (params, opt_state, key), (jnp.mean(jnp.abs(Rbar)), kl_stage)
+            # TR diagnostics (logged regardless of use_vtr): weighted + unweighted control-space drift
+            w_tr = companion_sde_weight(t, ent_eps)[:, 0]
+            v_now = apply_v(actor_state, jax.lax.stop_gradient(params), I_t, obs_r, t, jnp.full((Bm, 1), beta_next))
+            v_old_d = apply_v(actor_state, jax.lax.stop_gradient(old_params), I_t, obs_r, t, jnp.full((Bm, 1), beta_next))
+            dv2 = jnp.sum((v_now - v_old_d) ** 2, axis=-1)
+            return (params, opt_state, key), (jnp.mean(jnp.abs(Rbar)), kl_stage,
+                                              jnp.mean(w_tr * dv2), jnp.mean(dv2), jnp.mean(w_tr))
 
-        (params, opt_state, key), (advs, kls) = jax.lax.scan(
+        (params, opt_state, key), (advs, kls, vtrs, vtr_unws, ews) = jax.lax.scan(
             body, (actor_state.params, actor_state.opt_state, key), bg[:-1])
         actor_state = actor_state.replace(params=params, opt_state=opt_state,
                                           step=actor_state.step + (nba - 1))
@@ -273,6 +303,9 @@ class TMFlow(DIME):
         _, H = flow_action_entropy(actor_state, jax.lax.stop_gradient(actor_state.params),
                                    obs_r, ke, 1.0, A, N, base_std, k, ent_eps)
         H = jnp.mean(H)
-        metrics = {"entropy": H, "run_costs": -H, "sto_costs": 0.0, "terminal_costs": 0.0,
-                   "adv_mag": jnp.mean(advs), "alpha": alpha, "tilt_kl": jnp.sum(kls)}
+        metrics = {"entropy": H, "entropy_raw": H, "entropy_backup": H - A * jnp.log(2.0),
+                   "run_costs": -H, "sto_costs": 0.0, "terminal_costs": 0.0,
+                   "adv_mag": jnp.mean(advs), "alpha": alpha, "tilt_kl": jnp.sum(kls),
+                   "vtr": jnp.mean(vtrs), "vtr_unweighted": jnp.mean(vtr_unws),
+                   "energy_weight_mean": jnp.mean(ews)}
         return actor_state, qf_state, jnp.array(0.0), key, [metrics, {}]

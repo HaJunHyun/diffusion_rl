@@ -54,12 +54,13 @@ actor:
   center_reward: true   # subtract per-state baseline from R before exp (document's centering CV, c_lambda)
   itm_exact: true       # exact e^{h*Rbar} tilt (true) vs first-order 1+h*Rbar (false)
   tilt_clip: 5.0        # clamp h*Rbar in the exponent (prevents e^{} overflow)
-  use_velocity_tr: false  # OPTIONAL velocity-space TR (off => only the tilt-step KL via h controls drift)
-  vtr_lambda: 1.0       # coeff if use_velocity_tr=true
-  b0_coef: 1.0          # weight of the v(beta=0)=0 anchor (VP reference velocity)
-  # --- divergence-free entropy surrogate (companion-SDE path-ELBO) ---
+  use_velocity_tr: true   # AMDP/SOC-aligned control-space TR (recommended ON): (2/sigma_t^2)||b-b_old||^2
+  vtr_lambda: 1.0       # TR coefficient (try 0.1-1.0); larger = tighter trust region per actor update
+  b0_coef: 1.0          # OPTIONAL v(beta=0)=0 anchor (no longer required: beta=0 stage is now exact)
+  # --- divergence-free entropy surrogate (companion-SDE path-ELBO); SAME 2/sigma_t^2 weight as the TR ---
   ent_eps: 0.05         # t-clip for 2/sigma_t^2=(2/pi)tan(pi t/2); estimate is sensitive to this near t=1
   target_ent_mult: 1.0  # target entropy = target_ent_mult * action_dim (dual drives H -> -this)
-  # --- PURE documentation mode (drops ALL carryovers: no beta-conditioning, no sweep, no b0 anchor) ---
-  pure_doc: false       # true = doc-exact: single non-conditioned net (beta=1), one ITM tilt step/update
+  # --- PURE-DOC mirror-descent DIAGNOSTIC (not the exact beta path; see tmflow.py comment) ---
+  pure_doc: false       # diagnostic only: single non-conditioned net (beta=1), repeated 1-step tilting.
+                        # For exact reference->Boltzmann annealing use the beta-conditioned sweep (default).
   pure_h: 0.2           # per-update tilt step h (pure_doc only; accumulates over updates)

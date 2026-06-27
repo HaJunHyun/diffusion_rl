@@ -22,17 +22,29 @@ off-policy framework + distributional critic.
 | `diag_tilt.py` | `diag_tilt.py` | the σ-gating diagnostic |
 | `gen_amdp_pairs.py` | `gen_amdp_pairs.py` | AMDP→flow pairs (warm-start) |
 | `diffusion/amdp.py`, `diffusion/od/amdp_sampling.py`, `configs/alg/amdp.yaml`, `run_amdp.py` | same | the gradient-based **AMDP baseline** we ported |
+| `tests/test_tmflow_math.py` | `tests/test_tmflow_math.py` | math/correctness checks (matched-erf, VP β=0, constant-Q no-op, no-divergence, entropy-constant, weighted TR) |
 | `tm_flow_ti_trainer.py`, `tm_flow_sac.py` | repo root | earlier standalone (pre-DIME-port) trainers |
 
 ## Run
 ```bash
 # from scratch (TMFlow)
 python run_tmflow.py alg=tmflow env_name=dm_control/cartpole-swingup seed=0 wandb.activate=false
-# documentation-exact mode (no beta-conditioning, iterative refinement)
+# mirror-descent diagnostic (single non-conditioned net; NOT the exact beta path -- see comments)
 python run_tmflow.py alg=tmflow ... alg.actor.pure_doc=true
 # gradient baseline
 python run_amdp.py  alg=amdp  env_name=dm_control/cartpole-swingup seed=0 wandb.activate=false
+# math/correctness tests
+python tests/test_tmflow_math.py
 ```
+
+## Formulation fixes (math-correctness pass)
+The implementation was aligned to the TM-AMDP formulation: (1) VP stochastic interpolant; (2) **exact**
+Gaussian reference at β=0 (`y∼ρ_ref`, `v_{t,0}=0`, not approximated by the net); (3) ITM actor with scalar
+`R=Q/α`; (4) divergence-free **companion-SDE** entropy surrogate `H_lb=d·log2−∫(2/σ_t²)‖b‖²dt`;
+(5) **AMDP/SOC-aligned weighted velocity TR** `(2/σ_t²)‖b−b_old‖²` (the *same* `2/σ_t²` weight as the
+entropy; on by default); (6) the `d·log2` constant is dropped from the **critic backup** (`H_backup=−energy`)
+to avoid atom saturation, while raw entropy is still logged + used by the α-dual. No `∇ₐQ`, no CNF
+divergence, no Hutchinson trace, no tanh squashing.
 
 ## Key result
 The method is correctly implemented and stable, but **caps well below gradient-based AMDP** (e.g. a

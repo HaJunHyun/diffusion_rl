@@ -1,13 +1,14 @@
 """Flow actor + helpers for TMFlow (= DIME with a beta-conditioned FLOW actor learned by
-value-only tilt matching; soft value by thermodynamic integration). Mirrors the role of
-amdp_sampling.py for AMDP, but the actor is a NEW net (FlowVelocityNet, beta-conditioned)
-that REPLACES DIME's score-net (the score-net has no beta input).
+value-only tilt matching; soft value by a divergence-free companion-SDE entropy surrogate --
+NO CNF divergence, NO Hutchinson trace). Mirrors the role of amdp_sampling.py for AMDP, but the
+actor is a NEW net (FlowVelocityNet, beta-conditioned) that REPLACES DIME's score-net (no beta).
 
 Conventions: Z_0 ~ N(0, base_std^2); ODE dz/dt = v(z,obs,t,beta) (Euler, N steps); a = erf(k Z_1).
 Stochasticity from Z_0 only. Matched-erf: base_std = sigma_bar_1, k = 1/(sqrt2 base_std) =>
 beta=0 flow outputs Uniform(-1,1). DIME sampler interface (used for rollout/eval + as the
 single-action API): (key, actor_state, params, observations, stop_grad) ->
-(action, run_costs, sto_costs, terminal_costs, latents, v_t)  [costs are 0; TI replaces them].
+(action, run_costs, sto_costs, terminal_costs, latents, v_t)  [costs are 0; the entropy
+surrogate carries the soft-value entropy term].
 """
 import math
 import jax
@@ -92,6 +93,14 @@ def ode_latents(actor_state, params, obs, key, beta, n_steps, base_std, adim):
     return z, jnp.stack(lat, axis=0)
 
 
+def companion_sde_weight(t, ent_eps):
+    """2/sigma_t^2 for the VP companion SDE: sigma_t^2 = pi*cot(pi t/2) => 2/sigma_t^2 = (2/pi)*tan(pi t/2).
+    Shape-preserving (scalar or [B,1]). t clipped to [ent_eps, 1-ent_eps] (the weight is singular at
+    t->1, where sigma_t->0). Used IDENTICALLY by the entropy surrogate and the actor velocity TR."""
+    tc = jnp.clip(t, ent_eps, 1.0 - ent_eps)
+    return (2.0 / math.pi) * jnp.tan(0.5 * math.pi * tc)
+
+
 def flow_action_entropy(actor_state, params, obs, key, beta, adim, n_steps, base_std, k, ent_eps):
     """Sample a = erf(k Y_1) along the flow ODE AND the DIVERGENCE-FREE entropy lower bound
     (companion-SDE / AMDP path-ELBO; b_0=0 for the VP reference):
@@ -106,8 +115,7 @@ def flow_action_entropy(actor_state, params, obs, key, beta, adim, n_steps, base
     energy = jnp.zeros((B,))
     for i in range(n_steps):
         t = i * dt
-        tc = min(max(t, ent_eps), 1.0 - ent_eps)
-        w = (2.0 / math.pi) * math.tan(0.5 * math.pi * tc)     # 2/sigma_t^2 (python float, static per step)
+        w = companion_sde_weight(jnp.asarray(t, dtype=jnp.float32), ent_eps)   # SAME VP weight as actor TR
         b = apply_v(actor_state, params, z, obs, jnp.full((B, 1), t), bcol)
         energy = energy + w * jnp.sum(b ** 2, axis=-1) * dt
         z = z + dt * b

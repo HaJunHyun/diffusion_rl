@@ -1,10 +1,10 @@
-"""Phase 1: beta-conditioned FLOW policy for TM-AMDP (tm_flow_ti), flax linen.
+"""beta-conditioned FLOW policy for TM-AMDP / TMFlow, flax linen.
 
 Replaces AMDP's controlled-SDE actor with a stochastic-interpolant FLOW:
     Z_0 ~ N(0, base_std^2 I),   dZ_t/dt = v_theta(Z_t, s, t, beta),   a = erf(k Z_1).
-Stochasticity comes from Z_0 (no Brownian noise in sampling). beta conditions the tilt
-level (needed by the TI soft-value critic). Matched-erf: base_std = sigma_bar_1,
-k = 1/(sqrt2 * base_std)  =>  erf(k * N(0,sigma_bar_1^2)) ~ Uniform(-1,1).
+Stochasticity comes from Z_0 (no Brownian noise in sampling). beta conditions the tilt level
+(the reference->Boltzmann annealing grid 0->1 in the actor's ITM sweep). Matched-erf:
+base_std = sigma_bar_1, k = 1/(sqrt2 * base_std)  =>  erf(k * N(0,sigma_bar_1^2)) ~ Uniform(-1,1).
 
 Provides: FlowVelocityNet, ode_sample, cfm_distill_loss, beta0_boundary_loss, and the
 matched-erf squash constants (reused from amdp_sampling for consistency with AMDP).
@@ -70,29 +70,46 @@ def ode_sample(net, params, obs, key, beta, action_dim, n_steps, base_std):
     return z
 
 
-def cfm_distill_loss(net, params, key, x1_latent, obs, base_std):
-    """Independent CFM at beta=1: regress v(z_t,obs,t,1) -> (x1 - x0). x1_latent are the
-    pre-squash endpoints of the source (AMDP) policy."""
+def _vp_coeffs(t):
+    """VP interpolant coeffs (a,b,adot,bdot); local copy to avoid a circular import with flow_sampling."""
+    hp = (math.pi / 2.0) * t
+    return jnp.cos(hp), jnp.sin(hp), -(math.pi / 2.0) * jnp.sin(hp), (math.pi / 2.0) * jnp.cos(hp)
+
+
+def cfm_distill_loss(net, params, key, x1_latent, obs, base_std, interpolant="vp"):
+    """Independent CFM at beta=1: regress v(z_t,obs,t,1) -> the interpolant velocity. x1_latent are
+    the pre-squash endpoints of the source (AMDP) policy. VP (default) makes the warm-start path
+    consistent with the VP entropy surrogate; linear keeps the original (x1-x0) target."""
     k1, k2 = jax.random.split(key)
     B = x1_latent.shape[0]
     x0 = base_std * jax.random.normal(k1, x1_latent.shape)
     t = jax.random.uniform(k2, (B, 1), minval=1e-4, maxval=1 - 1e-4)
-    zt = (1 - t) * x0 + t * x1_latent
-    target = x1_latent - x0
+    if interpolant == "vp":
+        at, bt, adt, bdt = _vp_coeffs(t)
+        zt = at * x0 + bt * x1_latent
+        target = adt * x0 + bdt * x1_latent
+    else:  # linear
+        zt = (1 - t) * x0 + t * x1_latent
+        target = x1_latent - x0
     pred = net.apply(params, zt, obs, t, jnp.ones((B, 1)))
     return 0.5 * jnp.mean(jnp.sum((pred - target) ** 2, axis=-1))
 
 
-def beta0_boundary_loss(net, params, key, obs, action_dim, base_std):
-    """At beta=0 the endpoint is rho_ref; the correct independent-CFM velocity is
-    c(t) z, c(t)=(2t-1)/((1-t)^2+t^2). Anchors the base so the tilt bootstrap is consistent."""
+def beta0_boundary_loss(net, params, key, obs, action_dim, base_std, interpolant="vp"):
+    """At beta=0 the endpoint is rho_ref. For the VP interpolant the reference velocity is EXACTLY 0
+    (target = zeros); for the linear interpolant it is c(t) z, c(t)=(2t-1)/((1-t)^2+t^2). Anchors the
+    base so the tilt bootstrap is consistent with the interpolant the algorithm actually uses."""
     k1, k2, k3 = jax.random.split(key, 3)
     B = obs.shape[0]
     x0 = base_std * jax.random.normal(k1, (B, action_dim))
     x1 = base_std * jax.random.normal(k2, (B, action_dim))
     t = jax.random.uniform(k3, (B, 1), minval=1e-4, maxval=1 - 1e-4)
-    zt = (1 - t) * x0 + t * x1
-    c = (2 * t - 1) / ((1 - t) ** 2 + t ** 2)
-    target = c * zt
+    if interpolant == "vp":
+        at, bt, _, _ = _vp_coeffs(t)
+        zt = at * x0 + bt * x1
+        target = jnp.zeros_like(zt)          # VP reference velocity v_{t,0} == 0
+    else:  # linear
+        zt = (1 - t) * x0 + t * x1
+        target = ((2 * t - 1) / ((1 - t) ** 2 + t ** 2)) * zt
     pred = net.apply(params, zt, obs, t, jnp.zeros((B, 1)))
     return 0.5 * jnp.mean(jnp.sum((pred - target) ** 2, axis=-1))
