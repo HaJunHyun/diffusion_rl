@@ -1,0 +1,65 @@
+# TMFlow = DIME off-policy setup with a beta-conditioned FLOW actor learned by STANDARD tilt
+# matching (ITM, VP interpolant) + a soft Bellman critic whose entropy is the DIVERGENCE-FREE
+# companion-SDE surrogate H_lb^flow = d*log2 - int (2/sigma_t^2)||b||^2 dt (no Hutchinson, no TI).
+# Critic/buffer/UTD kept = DIME so the comparison isolates the actor objective + the soft value.
+tau: 1.0
+policy_tau: 1.0
+utd: 1                # lighter (was 2) — TMFlow's per-step cost (TI scan + actor scan) is heavy
+gamma: 0.99
+policy_delay: 3
+batch_size: 256
+buffer_size: 1000000
+learning_starts: 5000
+reset_models: False
+
+ent_coef:
+  type: "auto"    # auto-tune alpha (temperature dual) via a VALUE-ONLY entropy estimate (see update_actor)
+  init: 5.0       # starting alpha
+  target: 6.0
+
+critic:
+  activation: 'relu'
+  n_critics: 2
+  hs: [2048, 2048]
+  dropout_rate: null
+  use_layer_norm: False
+  n_atoms: 101
+  v_min: -200
+  v_max: 200
+  entr_coeff: 0.005
+  # (n_beta_ti removed: the critic no longer uses thermodynamic integration -- see entropy surrogate)
+
+optimizer:
+  bn: True
+  bn_momentum: 0.99
+  bn_mode: brn_actor
+  bn_warmup: 100000
+  lr_critic: 3.0e-4
+  lr_actor: 3.0e-4
+  b1: 0.5
+  do_actor_grad_clip: True
+  actor_grad_clip: 1.0
+
+actor:
+  diff_steps: 8         # flow ODE steps (8 for d=38 expressiveness; 4-5 fine for low-d)
+  flow_hidden: 512      # flow net width
+  flow_layers: 4        # flow net depth
+  sigma_min: 0.1        # matched-erf reference (base_std = sigma_bar_1, k = 1/(sqrt2 base_std))
+  sigma_max: 2.0
+  alpha: 5.0            # UNUSED when ent_coef.type=auto (alpha comes from ent_coef.init); label only
+  n_beta_act: 5         # tilt-matching sweep stages; tilt step h = 1/(n_beta_act-1)
+  k_act: 4              # actions per state for the per-state baseline (centering control variate)
+  # --- standard ITM + VP interpolant (the document) ---
+  interpolant: "vp"     # "vp" (cos/sin, v_ref=0, NO boundary loss) | "linear" (c(t)z boundary, ablation)
+  center_reward: true   # subtract per-state baseline from R before exp (document's centering CV, c_lambda)
+  itm_exact: true       # exact e^{h*Rbar} tilt (true) vs first-order 1+h*Rbar (false)
+  tilt_clip: 5.0        # clamp h*Rbar in the exponent (prevents e^{} overflow)
+  use_velocity_tr: false  # OPTIONAL velocity-space TR (off => only the tilt-step KL via h controls drift)
+  vtr_lambda: 1.0       # coeff if use_velocity_tr=true
+  b0_coef: 1.0          # weight of the v(beta=0)=0 anchor (VP reference velocity)
+  # --- divergence-free entropy surrogate (companion-SDE path-ELBO) ---
+  ent_eps: 0.05         # t-clip for 2/sigma_t^2=(2/pi)tan(pi t/2); estimate is sensitive to this near t=1
+  target_ent_mult: 1.0  # target entropy = target_ent_mult * action_dim (dual drives H -> -this)
+  # --- PURE documentation mode (drops ALL carryovers: no beta-conditioning, no sweep, no b0 anchor) ---
+  pure_doc: false       # true = doc-exact: single non-conditioned net (beta=1), one ITM tilt step/update
+  pure_h: 0.2           # per-update tilt step h (pure_doc only; accumulates over updates)

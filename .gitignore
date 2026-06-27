@@ -1,0 +1,26 @@
+# nested git repos + heavy artifacts — kept local, not pushed
+trudi/
+outputs/
+**/outputs/
+wandb/
+**/wandb/
+logs/
+**/logs/
+
+# data / checkpoints
+*.npz
+*.msgpack
+*.ckpt
+*.pt
+*.pth
+
+# python
+__pycache__/
+**/__pycache__/
+*.pyc
+*.pyo
+.ipynb_checkpoints/
+
+# misc
+*.log
+.DS_Store
